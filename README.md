@@ -104,6 +104,7 @@ Due to the lack of pre-consented first-party applications, the fallback flows ca
 | `AuthCode` | Legacy compatibility is required | Windows | Partial coverage. No standalone `PIM for Groups`, `Access Packages`, or `Catalogs` report. |
 | `DeviceCode` | Browser-based authentication is not possible | Windows, Linux, macOS | Partial coverage. No standalone `PIM for Groups`, `Access Packages`, or `Catalogs` report. Some Security Findings checks run with reduced depth. |
 | `ManualCode` | Authentication must be completed through a separate browser session | Windows, Linux, macOS | Partial coverage. No standalone `PIM for Groups`, `Access Packages`, or `Catalogs` report. |
+| `AccessToken` | Only access tokens are available (Graph, optionally ARM) | Windows, Linux, macOS | Coverage depends on the permissions in the supplied tokens. No token refresh: the run must finish before the tokens expire. |
 
 </details>
 
@@ -191,6 +192,22 @@ Grant the following **Application** permissions (not Delegated) on the app regis
 
 In addition, assign the **Azure Reader** role on the root management group (or every relevant subscription) and optionally the **Global Reader** role to the service principal in Entra ID (required for per-user MFA status).
 
+#### Fallback: Supplied Access Tokens
+Uses access tokens that were obtained elsewhere (e.g. from another tool, a browser session or a compromised workload). No sign-in is performed.
+
+```powershell
+# Graph only (Azure IAM is skipped)
+.\run_EntraFalcon.ps1 -AuthFlow AccessToken -GraphAccessToken "eyJ0eXAi..."
+
+# Graph + Azure Resource Manager
+.\run_EntraFalcon.ps1 -AuthFlow AccessToken -GraphAccessToken "eyJ0eXAi..." -ArmAccessToken "eyJ0eXAi..."
+```
+
+- `-GraphAccessToken` must have the audience `https://graph.microsoft.com`; `-ArmAccessToken` must have the audience `https://management.azure.com` (or `https://management.core.windows.net`). Both must come from the same tenant.
+- Delegated and app-only tokens are supported. The Graph token is reused for all Graph-based checks (including PIM, PIM for Groups, Intune RBAC and Access Packages); checks the token is not permitted to run are reported as coverage gaps.
+- The tokens cannot be refreshed. When a Graph or ARM token is invalid, expired, rejected with HTTP 401 or expires within 10 minutes, EntraFalcon pauses and asks in the console for a new one: paste it, press Enter to read it from the clipboard, or type `s` to skip. The new token must belong to the same tenant. Skipping near expiry keeps the current token until it has expired; skipping an expired token disables further prompts for that resource. In non-interactive sessions no prompt is shown.
+- Treat the tokens as secrets: they are visible in the process list and the shell history.
+
 #### Fallback: Auth Code Flow (Windows only)
 
 ```powershell
@@ -242,8 +259,10 @@ This also skips the standalone `PIM for Groups` settings report.
 | **LimitResults**       | Limits the number of groups and users in the report (after sorting by risk). Useful for large tenants.                           | -                                                 |
 | **LogLevel**           | Controls runtime cli logging verbosity. Supported values: `Off` (default), `Verbose`, `Debug`, `Trace`.                          | `Off`                                             |
 | **ApiTop**             | Sets the requested Graph API page size (objects per response). Lower values can reduce timeout risk (HTTP 504), but increase request count. | `999` (Valid range: 5–999)                        |
-| **AuthFlow**           | Preferred auth-flow selector. Values: `BroCi` (default), `AuthCode`, `DeviceCode`, `ManualCode`, `BroCiManualCode`, `BroCiToken`, `ServicePrincipal`. | `BroCi`                                         |
+| **AuthFlow**           | Preferred auth-flow selector. Values: `BroCi` (default), `AuthCode`, `DeviceCode`, `ManualCode`, `BroCiManualCode`, `BroCiToken`, `ServicePrincipal`, `AccessToken`. | `BroCi`                                         |
 | **BroCiToken**         | Azure Portal **refresh token** for `AuthFlow BroCiToken`.                                                                          | -                                                 |
+| **GraphAccessToken**   | Microsoft Graph **access token** (JWT). Required for `-AuthFlow AccessToken`.                                                     | -                                                 |
+| **ArmAccessToken**     | Azure Resource Manager **access token** (JWT). Optional for `-AuthFlow AccessToken`; without it Azure IAM is not assessed.        | -                                                 |
 | **SPClientId**         | Application (client) ID of the service principal. Required for `-AuthFlow ServicePrincipal`.                                      | -                                                 |
 | **SPClientSecret**     | Client secret for the service principal. Used with `-AuthFlow ServicePrincipal`.                                                  | -                                                 |
 | **SPCertificatePath**  | Path to a PFX/P12 certificate file for service principal authentication.                                                          | -                                                 |

@@ -7074,7 +7074,7 @@ function Test-NonWindowsAuthFlowCompatibility {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
-        [ValidateSet("BroCi", "AuthCode", "DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal")]
+        [ValidateSet("BroCi", "AuthCode", "DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal", "AccessToken")]
         [string]$AuthFlow = "BroCi",
 
         [Parameter(Mandatory = $false)]
@@ -7086,7 +7086,7 @@ function Test-NonWindowsAuthFlowCompatibility {
         return $true
     }
 
-    $nonWindowsSupportedFlows = @("DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal")
+    $nonWindowsSupportedFlows = @("DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal", "AccessToken")
     if ($nonWindowsSupportedFlows -contains $AuthFlow) {
         return $true
     }
@@ -7099,6 +7099,7 @@ function Test-NonWindowsAuthFlowCompatibility {
         "BroCiManualCode" = "BroCi + Manual Code Flow"
         "BroCiToken" = "BroCi with Token"
         "ServicePrincipal" = "Client Credentials (App Only)"
+        "AccessToken" = "Supplied Access Tokens"
     }
 
     $flowHint = @{
@@ -7109,6 +7110,7 @@ function Test-NonWindowsAuthFlowCompatibility {
         "BroCiManualCode" = "-AuthFlow BroCiManualCode"
         "BroCiToken" = '-AuthFlow BroCiToken -BroCiToken "<refresh_token>"'
         "ServicePrincipal" = '-AuthFlow ServicePrincipal -SPClientId "<id>" -SPClientSecret "<secret>"'
+        "AccessToken" = '-AuthFlow AccessToken -GraphAccessToken "<jwt>" [-ArmAccessToken "<jwt>"]'
     }
 
     $selectedDisplay = if ($flowDisplay.ContainsKey($AuthFlow)) { $flowDisplay[$AuthFlow] } else { $AuthFlow }
@@ -7122,6 +7124,7 @@ function Test-NonWindowsAuthFlowCompatibility {
     Write-Host "    - BroCi + Manual Code Flow: -AuthFlow BroCiManualCode"
     Write-Host "    - BroCi with Token: -AuthFlow BroCiToken -BroCiToken `"<refresh_token>`""
     Write-Host "    - Device Code Flow: -AuthFlow DeviceCode"
+    Write-Host "    - Supplied Access Tokens: -AuthFlow AccessToken -GraphAccessToken `"<jwt>`" [-ArmAccessToken `"<jwt>`"]"
     Write-Host "[i] See '$ReadmePath' for more details."
 
     return $false
@@ -7884,7 +7887,9 @@ function EnsureAuthMsGraph {
         write-host "[+] MS Graph successfully authenticated"
         $result = $true
     } else {
-        if (-not $GLOBALAuthParameters['Tenant']) {write-host "[i] Maybe try to specify the tenant: -Tenant"}
+        if ([string]$GLOBALAuthMethods.AuthFlow -eq "AccessToken") {
+            write-host "[i] Check that the supplied Graph access token is still valid and carries the required permissions."
+        } elseif (-not $GLOBALAuthParameters['Tenant']) {write-host "[i] Maybe try to specify the tenant: -Tenant"}
         Write-host "[!] Aborting"
         $result = $false
     }
@@ -7938,6 +7943,12 @@ function AuthCheckMSGraph {
                 }
             } elseif ($isUnauthorized) {
                 Write-Host '[!] Microsoft Graph rejected the access token (401). The token may be expired, revoked, invalid, or intended for another resource.'
+            }
+            if (($isUnauthorized -or $isCaeChallenge) -and [string]$GLOBALAuthMethods.AuthFlow -eq "AccessToken" -and -not $script:EntraFalconSuppliedTokenRetrying) {
+                if (Update-EntraFalconSuppliedAccessToken -Resource Graph -Force) {
+                    $script:EntraFalconSuppliedTokenRetrying = $true
+                    try { return (AuthCheckMSGraph) } finally { $script:EntraFalconSuppliedTokenRetrying = $false }
+                }
             } elseif ($isForbidden) {
                 Write-Host '[!] Microsoft Graph authentication succeeded, but the token is not authorized for the organization check (403).'
             } else {
@@ -8712,6 +8723,14 @@ function RefreshAuthenticationSecurityFindingsMsGraph {
 function Invoke-CheckTokenExpiration ($Object) {
     #write-host "[*] Checking access token expiration... $($Object.Target)"
     $validForMinutes = [Math]::Ceiling((NEW-TIMESPAN -Start (Get-Date) -End $Object.Expiration_time).TotalMinutes)
+
+    # Supplied access tokens: report "needs renewal" only inside the prompt margin, so the caller's refresh
+    # path asks the user for a new token. Once the user skipped, stay quiet while the token still works.
+    if ($null -ne $GLOBALAuthMethods -and [string]$GLOBALAuthMethods.AuthFlow -eq "AccessToken") {
+        if ($validForMinutes -gt $script:EntraFalconSuppliedTokenPromptMarginMinutes) { return $true }
+        if ($validForMinutes -gt 0 -and (Test-EntraFalconSuppliedTokenPromptSuppressed)) { return $true }
+        return $false
+    }
 
     #Check if the token is valid for more than 30 minutes
     if ($validForMinutes -ge 30) {
@@ -11140,6 +11159,7 @@ function Invoke-AzureResourceGraphPagedQuery {
     if (-not $RequestInvoker) {
         $RequestInvoker = {
             param($RequestUri, $RequestBody)
+            Update-EntraFalconSuppliedAccessToken -Resource Arm | Out-Null
             Send-ApiRequest -Method POST -Uri $RequestUri -AccessToken $GLOBALArmAccessToken.access_token -UserAgent $($GlobalAuditSummary.UserAgent.Name) -Body $RequestBody -Silent -ErrorAction Stop
         }
     }
@@ -11624,6 +11644,7 @@ function Get-AllAzureIAMAssignmentsNative {
     $collectedAssignments = [System.Collections.Generic.List[object]]::new()
 
     foreach ($subscription in $subscriptions) {       
+        Update-EntraFalconSuppliedAccessToken -Resource Arm | Out-Null
         # Two lookup strategies are used for Azure PIM activations:
         # - by originating roleAssignment id when ARM provides a direct link
         # - by principal/role/scope as a fallback for less explicit responses
@@ -12429,7 +12450,7 @@ function Get-IntuneRbacRoleAssignments {
         $authFlow = [string]$GLOBALAuthMethods.AuthFlow
     }
 
-    $supportedAuthFlow = (@("BroCi", "BroCiManualCode", "BroCiToken") -contains $authFlow) -or $authFlow -eq "ServicePrincipal"
+    $supportedAuthFlow = (@("BroCi", "BroCiManualCode", "BroCiToken") -contains $authFlow) -or $authFlow -eq "ServicePrincipal" -or $authFlow -eq "AccessToken"
     if (-not $supportedAuthFlow) {
         $global:GLOBALIntuneRbacChecked = $true
         $global:GLOBALIntuneRbacSkipReason = "Intune RBAC role assignments were not assessed because AuthFlow '$authFlow' is not supported for this check."
@@ -12779,8 +12800,9 @@ function Get-PimforGroupsAssignments {
         $isBroCiFlow = @("BroCi", "BroCiManualCode", "BroCiToken") -contains [string]$GLOBALAuthMethods.AuthFlow
     }
     $isServicePrincipalFlow = ([string]$GLOBALAuthMethods.AuthFlow -eq "ServicePrincipal")
-    $global:GLOBALPimForGroupsPolicySettingsSupported = $isBroCiFlow -or $isServicePrincipalFlow
-    $global:GLOBALPimForGroupsPolicySettingsSkipReason = if ($isBroCiFlow -or $isServicePrincipalFlow) {
+    $isAccessTokenFlow = ([string]$GLOBALAuthMethods.AuthFlow -eq "AccessToken")
+    $global:GLOBALPimForGroupsPolicySettingsSupported = $isBroCiFlow -or $isServicePrincipalFlow -or $isAccessTokenFlow
+    $global:GLOBALPimForGroupsPolicySettingsSkipReason = if ($isBroCiFlow -or $isServicePrincipalFlow -or $isAccessTokenFlow) {
         $null
     } else {
         "PIM for Groups settings report requires BroCi authentication because non-BroCi flows do not have the required pre-consented permissions."
@@ -12792,7 +12814,8 @@ function Get-PimforGroupsAssignments {
     }
 
     # /me is not available for app-only tokens. using /organization as a connectivity check instead
-    $authCheckUri = if ($GLOBALAuthMethods.AuthFlow -eq "ServicePrincipal") { '/organization?$select=id' } else { '/me?$select=id' }
+    # Supplied tokens can be app-only as well, so they use the same check.
+    $authCheckUri = if ($GLOBALAuthMethods.AuthFlow -eq "ServicePrincipal" -or $GLOBALAuthMethods.AuthFlow -eq "AccessToken") { '/organization?$select=id' } else { '/me?$select=id' }
     try {
         $AuthCheck = Send-GraphRequest -AccessToken $GLOBALPimForGroupAccessToken.access_token -Method GET -Uri $authCheckUri -BetaAPI -UserAgent $($GlobalAuditSummary.UserAgent.Name) -erroraction Stop
     } catch {
@@ -13798,7 +13821,7 @@ function Set-AssessmentIdentity {
 
     # Without any user claim the token type is ambiguous, so the auth flow decides
     if (-not $IsAppOnly -and [string]::IsNullOrWhiteSpace($UserClaimValue)) {
-        $IsAppOnly = ($AuthFlow -eq "ServicePrincipal")
+        $IsAppOnly = ($AuthFlow -eq "ServicePrincipal" -or ($AuthFlow -eq "AccessToken" -and -not [string]::IsNullOrWhiteSpace([string]$Claims.appid) -and [string]::IsNullOrWhiteSpace([string]$Claims.scp)))
     }
 
     if ($IsAppOnly) {
@@ -13933,6 +13956,246 @@ function Format-ReportSection {
 }
 
 
+<#
+    .SYNOPSIS
+    Validates a user-supplied access token (JWT) and wraps it in the token object shape used across EntraFalcon.
+
+    .DESCRIPTION
+    Used by -AuthFlow AccessToken. The token is decoded (not cryptographically verified; the API does that),
+    its audience is checked against the expected resource and its expiry is turned into Expiration_time so
+    the existing expiration and provider logic keeps working. Terminates on invalid or expired tokens.
+
+    .PARAMETER Resource
+    Graph or Arm.
+#>
+function New-EntraFalconSuppliedAccessToken {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$AccessToken,
+        [Parameter(Mandatory = $true)][ValidateSet("Graph", "Arm")][string]$Resource,
+        [Parameter(Mandatory = $false)][string]$ParameterName = "AccessToken"
+    )
+
+    $token = $AccessToken.Trim()
+    if ($token -match '^(?i)bearer\s+') { $token = ($token -replace '^(?i)bearer\s+', '').Trim() }
+
+    if ($token.StartsWith("1.")) {
+        Write-Error "Invalid -$ParameterName`: refresh token detected. An access token (JWT starting with 'eyJ') is required." -ErrorAction Stop
+    }
+    if (-not $token.StartsWith("eyJ") -or @($token -split '\.').Count -ne 3) {
+        Write-Error "Invalid -$ParameterName`: expected a JWT access token (header.payload.signature starting with 'eyJ')." -ErrorAction Stop
+    }
+
+    try {
+        $claims = Invoke-ParseJwt -Jwt $token -ErrorAction Stop
+    } catch {
+        Write-Error "Invalid -$ParameterName`: the token payload could not be decoded ($($_.Exception.Message))." -ErrorAction Stop
+    }
+
+    $expectedAudiences = switch ($Resource) {
+        "Graph" { @("00000003-0000-0000-c000-000000000000", "https://graph.microsoft.com", "https://graph.microsoft.com/") }
+        "Arm"   { @("797f4846-ba00-4fd7-ba43-dac1f8f63013", "https://management.azure.com", "https://management.azure.com/", "https://management.core.windows.net", "https://management.core.windows.net/") }
+    }
+    $audience = [string]$claims.aud
+    if ($expectedAudiences -notcontains $audience.ToLowerInvariant()) {
+        Write-Error "Invalid -$ParameterName`: audience '$audience' is not a $Resource token. Expected one of: $($expectedAudiences -join ', ')." -ErrorAction Stop
+    }
+
+    if ($null -eq $claims.exp) {
+        Write-Error "Invalid -$ParameterName`: the token has no 'exp' claim." -ErrorAction Stop
+    }
+    $expiration = [DateTimeOffset]::FromUnixTimeSeconds([int64]$claims.exp).LocalDateTime
+    $validForMinutes = [Math]::Floor(($expiration - (Get-Date)).TotalMinutes)
+    if ($validForMinutes -le 0) {
+        Write-Error "Invalid -$ParameterName`: the token expired at $expiration." -ErrorAction Stop
+    }
+
+    $isAppOnly = ([string]$claims.idtyp -eq "app") -or ([string]::IsNullOrWhiteSpace([string]$claims.scp) -and $null -ne $claims.roles)
+    $principal = if ($isAppOnly) {
+        if ($claims.app_displayname) { [string]$claims.app_displayname } else { [string]$claims.appid }
+    } else {
+        foreach ($c in @("upn", "unique_name", "preferred_username", "oid")) { if ($claims.$c) { [string]$claims.$c; break } }
+    }
+
+    Write-Host "[+] $Resource access token accepted: $(if ($isAppOnly) { 'app-only' } else { 'delegated' }) / $principal / tenant $($claims.tid) / valid for $validForMinutes minutes"
+    if ($validForMinutes -lt 30) {
+        Write-Host "[!] The $Resource access token expires in less than 30 minutes and cannot be refreshed. Large tenants may not finish in time."
+    }
+
+    return [pscustomobject]@{
+        access_token    = $token
+        token_type      = "Bearer"
+        refresh_token   = $null
+        expires_in      = [int]($expiration - (Get-Date)).TotalSeconds
+        Expiration_time = $expiration
+        TenantId        = [string]$claims.tid
+        IsAppOnly       = $isAppOnly
+        Supplied        = $true
+    }
+}
+
+#region Supplied access token guard (AuthFlow AccessToken)
+# Supplied tokens cannot be refreshed, so when one is expired or about to expire the user is asked in the
+# console for a new one. Graph and ARM are tracked separately.
+$script:EntraFalconSuppliedTokenPromptMarginMinutes = 10
+# Per resource: None | SkippedNearExpiry (no new prompt until expired) | Declined (no prompt anymore)
+$script:EntraFalconSuppliedTokenPromptState = @{ Graph = 'None'; Arm = 'None' }
+
+function Test-EntraFalconSuppliedTokenPromptSuppressed {
+    param([ValidateSet("Graph", "Arm")][string]$Resource = "Graph")
+    return ($script:EntraFalconSuppliedTokenPromptState[$Resource] -ne 'None')
+}
+
+function Test-EntraFalconInteractiveConsole {
+    if (-not [Environment]::UserInteractive) { return $false }
+    if (@([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^(?i)-noni' }).Count -gt 0) { return $false }
+    try { if ([Console]::IsInputRedirected) { return $false } } catch { }
+    return $true
+}
+
+<#
+    .SYNOPSIS
+    Asks the user in the console for a new Graph or ARM access token and validates it.
+    Enter = read from clipboard, 's' = skip. Returns the token object or $null.
+#>
+function Read-EntraFalconSuppliedAccessToken {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("Graph", "Arm")][string]$Resource,
+        [Parameter(Mandatory = $false)][string]$Reason,
+        [Parameter(Mandatory = $false)][string]$ExpectedTenantId,
+        [Parameter(Mandatory = $false)][int]$MaxAttempts = 3
+    )
+
+    $label = if ($Resource -eq "Graph") { "Microsoft Graph (aud https://graph.microsoft.com)" } else { "Azure Resource Manager (aud https://management.azure.com)" }
+
+    if (-not (Test-EntraFalconInteractiveConsole)) {
+        Write-Host "[!] $Reason"
+        Write-Host "[!] Non-interactive session: cannot ask for a new $Resource access token."
+        return $null
+    }
+
+    Write-Host ""
+    if ($Reason) { Write-Host "[!] $Reason" -ForegroundColor Yellow }
+    Write-Host "[?] A new $label access token is required." -ForegroundColor Yellow
+
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $value = Read-Host "[?] Paste the new $Resource access token (Enter = read from clipboard, 's' = skip)"
+        if ($null -eq $value) { $value = "" }
+        $value = $value.Trim()
+
+        if ($value -eq 's' -or $value -eq 'skip') {
+            Write-Host "[i] No new $Resource access token supplied."
+            return $null
+        }
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            try {
+                $value = [string](Get-Clipboard -Raw -ErrorAction Stop)
+                $value = $value.Trim()
+            } catch {
+                Write-Host "[!] Clipboard is not available here ($($_.Exception.Message)). Paste the token instead."
+                continue
+            }
+            if ([string]::IsNullOrWhiteSpace($value)) {
+                Write-Host "[!] Clipboard is empty."
+                continue
+            }
+        }
+
+        try {
+            $tokenObject = New-EntraFalconSuppliedAccessToken -AccessToken $value -Resource $Resource -ParameterName "$($Resource)AccessToken" -ErrorAction Stop
+        } catch {
+            Write-Host "[!] $($_.Exception.Message)" -ForegroundColor Red
+            continue
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedTenantId) -and $tokenObject.TenantId -ne $ExpectedTenantId) {
+            Write-Host "[!] Token tenant ($($tokenObject.TenantId)) differs from the assessed tenant ($ExpectedTenantId)." -ForegroundColor Red
+            continue
+        }
+
+        return $tokenObject
+    }
+
+    Write-Host "[!] No valid $Resource access token after $MaxAttempts attempts."
+    return $null
+}
+
+# Installs a new supplied token everywhere the previous one of the same resource is used.
+function Set-EntraFalconSuppliedAccessToken {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("Graph", "Arm")][string]$Resource,
+        [Parameter(Mandatory = $true)][object]$Token
+    )
+
+    if ($Resource -eq "Arm") {
+        $global:GLOBALAuthMethods.ArmAccessToken = $Token
+        if ($null -ne $global:GLOBALArmAccessToken) { $global:GLOBALArmAccessToken = $Token }
+    } else {
+        $global:GLOBALAuthMethods.GraphAccessToken = $Token
+        # In this flow every Graph purpose shares the one supplied token.
+        foreach ($name in @('GLOBALMsGraphAccessToken', 'GLOBALPIMsGraphAccessToken', 'GLOBALPimForGroupAccessToken', 'GLOBALSecurityFindingsGraphAccessTokenSpecial', 'GLOBALIntuneRbacAccessToken')) {
+            if ($null -ne (Get-Variable -Scope Global -Name $name -ValueOnly -ErrorAction SilentlyContinue)) {
+                Set-Variable -Scope Global -Name $name -Value $Token
+            }
+        }
+    }
+    $script:EntraFalconSuppliedTokenPromptState[$Resource] = 'None'
+    Write-Log -Level Verbose -Message "[Auth] Supplied $Resource access token replaced (valid until $($Token.Expiration_time))."
+}
+
+<#
+    .SYNOPSIS
+    Guard for supplied tokens: if the current Graph/ARM token is expired or inside the renewal margin,
+    asks the user for a new one. Returns $true when a usable token is in place afterwards.
+    No-op (returns $true) for other auth flows.
+#>
+function Update-EntraFalconSuppliedAccessToken {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("Graph", "Arm")][string]$Resource,
+        [Parameter(Mandatory = $false)][switch]$Force
+    )
+
+    if ($null -eq $GLOBALAuthMethods -or [string]$GLOBALAuthMethods.AuthFlow -ne "AccessToken") { return $true }
+
+    $current = if ($Resource -eq "Arm") { $GLOBALAuthMethods.ArmAccessToken } else { $GLOBALAuthMethods.GraphAccessToken }
+    if ($null -eq $current) { return $false }
+
+    $expiration = ConvertTo-EntraFalconLocalExpiration $current.Expiration_time
+    $minutesLeft = if ($null -ne $expiration) { [Math]::Floor(($expiration - (Get-Date)).TotalMinutes) } else { -1 }
+    $expired = ($minutesLeft -le 0)
+
+    if (-not $Force -and $minutesLeft -gt $script:EntraFalconSuppliedTokenPromptMarginMinutes) { return $true }
+
+    $state = $script:EntraFalconSuppliedTokenPromptState[$Resource]
+    if ($state -eq 'Declined') { return (-not $expired) }
+    if ($state -eq 'SkippedNearExpiry' -and -not $expired -and -not $Force) { return $true }
+
+    $reason = if ($Force) {
+        "The $Resource access token was rejected by the API."
+    } elseif ($expired) {
+        "The supplied $Resource access token has expired."
+    } else {
+        "The supplied $Resource access token expires in $minutesLeft minutes."
+    }
+
+    $newToken = Read-EntraFalconSuppliedAccessToken -Resource $Resource -Reason $reason -ExpectedTenantId $current.TenantId
+    if ($null -ne $newToken) {
+        Set-EntraFalconSuppliedAccessToken -Resource $Resource -Token $newToken
+        return $true
+    }
+
+    if ($expired -or $Force) {
+        $script:EntraFalconSuppliedTokenPromptState[$Resource] = 'Declined'
+        Write-Host "[!] Continuing without a valid $Resource token: dependent checks will fail or be skipped."
+        return $false
+    }
+    $script:EntraFalconSuppliedTokenPromptState[$Resource] = 'SkippedNearExpiry'
+    Write-Host "[i] Continuing with the current $Resource token. You will be asked again once it has expired."
+    return $true
+}
+#endregion
+
 function invoke-EntraFalconAuth {
     <#
     .SYNOPSIS
@@ -13988,7 +14251,7 @@ function invoke-EntraFalconAuth {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $false)]
-        [ValidateSet("BroCi", "AuthCode", "DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal")]
+        [ValidateSet("BroCi", "AuthCode", "DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal", "AccessToken")]
         [string]$AuthFlow = "BroCi",
 
         # Action
@@ -14025,7 +14288,14 @@ function invoke-EntraFalconAuth {
         [string]$SPPrivateKeyPemPath,
 
         [Parameter(Mandatory = $false)]
-        [System.Security.SecureString]$SPPrivateKeyPemPassword
+        [System.Security.SecureString]$SPPrivateKeyPemPassword,
+
+        # AccessToken flow: token objects built by New-EntraFalconSuppliedAccessToken
+        [Parameter(Mandatory = $false)]
+        [object]$GraphAccessToken,
+
+        [Parameter(Mandatory = $false)]
+        [object]$ArmAccessToken
 
     )
 
@@ -14043,6 +14313,9 @@ function invoke-EntraFalconAuth {
     if ($AuthFlow -eq "ServicePrincipal" -and [string]::IsNullOrWhiteSpace($GLOBALAuthParameters['Tenant'])) {
         throw "ServicePrincipal flow requires a tenant. Use -Tenant."
     }
+    if ($AuthFlow -eq "AccessToken" -and $null -eq $GraphAccessToken) {
+        throw "Invalid parameter combination: -AuthFlow AccessToken requires -GraphAccessToken."
+    }
 
     $isBroCiFlow = @("BroCi", "BroCiManualCode", "BroCiToken") -contains $AuthFlow
     $authMethodKey = switch ($AuthFlow) {
@@ -14050,6 +14323,7 @@ function invoke-EntraFalconAuth {
         "ManualCode" { "ManualCode" }
         "BroCiManualCode" { "ManualCode" }
         "ServicePrincipal" { "ServicePrincipal" }
+        "AccessToken" { "AccessToken" }
         default { "AuthCode" }
     }
 
@@ -14082,7 +14356,7 @@ function invoke-EntraFalconAuth {
             [ValidateSet("MainAuth", "PimforEntra", "PimforGroup", "Azure", "SecurityFindings", "IntuneRbac")]
             [string]$Purpose,
 
-            [ValidateSet("BroCi", "AuthCode", "DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal")]
+            [ValidateSet("BroCi", "AuthCode", "DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal", "AccessToken")]
             [string]$AuthFlow
         )
 
@@ -14180,6 +14454,11 @@ function invoke-EntraFalconAuth {
                         $global:GLOBALMsGraphAccessToken = & $InvokeCC
                         $true
                     }
+                    AccessToken = {
+                        if (-not (Update-EntraFalconSuppliedAccessToken -Resource Graph)) { return $false }
+                        $global:GLOBALMsGraphAccessToken = $global:GLOBALAuthMethods.GraphAccessToken
+                        $true
+                    }
                 }
 
                 PimforGroup = @{
@@ -14208,6 +14487,11 @@ function invoke-EntraFalconAuth {
                         $global:GLOBALPimForGroupAccessToken = & $InvokeCC
                         $true
                     }
+                    AccessToken = {
+                        if (-not (Update-EntraFalconSuppliedAccessToken -Resource Graph)) { return $false }
+                        $global:GLOBALPimForGroupAccessToken = $global:GLOBALAuthMethods.GraphAccessToken
+                        $true
+                    }
                 }
 
                 Azure = @{
@@ -14220,6 +14504,15 @@ function invoke-EntraFalconAuth {
                     }
                     ServicePrincipal = {
                         $global:GLOBALArmAccessToken = & $InvokeCC -Api "management.azure.com"
+                        $true
+                    }
+                    AccessToken = {
+                        if ($null -eq $ArmAccessToken) {
+                            Write-Host "[i] No -ArmAccessToken supplied. Skipping Azure Resource Manager checks."
+                            return $false
+                        }
+                        if (-not (Update-EntraFalconSuppliedAccessToken -Resource Arm)) { return $false }
+                        $global:GLOBALArmAccessToken = $global:GLOBALAuthMethods.ArmAccessToken
                         $true
                     }
                 }
@@ -14250,6 +14543,11 @@ function invoke-EntraFalconAuth {
                         $global:GLOBALPIMsGraphAccessToken = & $InvokeCC
                         $true
                     }
+                    AccessToken = {
+                        if (-not (Update-EntraFalconSuppliedAccessToken -Resource Graph)) { return $false }
+                        $global:GLOBALPIMsGraphAccessToken = $global:GLOBALAuthMethods.GraphAccessToken
+                        $true
+                    }
                 }
 
                 SecurityFindings = @{
@@ -14274,11 +14572,21 @@ function invoke-EntraFalconAuth {
                         $global:GLOBALSecurityFindingsGraphAccessTokenSpecial = $tokens
                         $true
                     }
+                    AccessToken = {
+                        if (-not (Update-EntraFalconSuppliedAccessToken -Resource Graph)) { return $false }
+                        $global:GLOBALSecurityFindingsGraphAccessTokenSpecial = $global:GLOBALAuthMethods.GraphAccessToken
+                        $true
+                    }
                 }
 
                 IntuneRbac = @{
                     ServicePrincipal = {
                         $global:GLOBALIntuneRbacAccessToken = & $InvokeCC
+                        $true
+                    }
+                    AccessToken = {
+                        if (-not (Update-EntraFalconSuppliedAccessToken -Resource Graph)) { return $false }
+                        $global:GLOBALIntuneRbacAccessToken = $global:GLOBALAuthMethods.GraphAccessToken
                         $true
                     }
                 }
@@ -14499,6 +14807,16 @@ function invoke-EntraFalconAuth {
     # EXECUTION
     # --------------------------
     $broKey = if ($isBroCiFlow) { 'BroCi' } else { 'NoBroCi' }
+
+    # Supplied access tokens come without a refresh token: "refresh" means asking the user for a new one.
+    if ($AuthFlow -eq "AccessToken" -and $Action -eq "Refresh") {
+        $resource = if ($Purpose -eq "Azure") { "Arm" } else { "Graph" }
+        $before = if ($resource -eq "Arm") { $GLOBALAuthMethods.ArmAccessToken } else { $GLOBALAuthMethods.GraphAccessToken }
+        $ok = Update-EntraFalconSuppliedAccessToken -Resource $resource
+        $after = if ($resource -eq "Arm") { $GLOBALAuthMethods.ArmAccessToken } else { $GLOBALAuthMethods.GraphAccessToken }
+        # Only report success when a new token was installed, so callers do not treat a no-op as a renewal.
+        return ($ok -and -not [object]::ReferenceEquals($before, $after))
+    }
 
     try {
         $plan = Get-Plan -Table $Routes -Keys @($Action, $broKey, $Purpose, $authMethodKey)
@@ -14932,4 +15250,4 @@ function Show-EntraFalconBanner {
     Write-Host ""
 }
 
-Export-ModuleMember -Function Show-EntraFalconBanner,AuthenticationMSGraph,Get-TenantReportAvailability,Get-TenantDomains,Initialize-TenantReportTabs,Set-GlobalReportManifest,Get-EffectiveEntraLicense,Get-Devices,Get-UsersBasic,Get-AgentObjectBasics,Get-ServicePrincipalSignInActivityLookup,Test-EntraFalconServicePrincipalInactive,Get-EntraFalconMfaCapabilityState,Get-EntraFalconUsr012Decision,Resolve-DirectoryObjectReference,Export-EntraFalconDebugObjectDump,Export-EntraFalconSecurityFindingsJson,Export-EntraFalconDataJson,start-CleanUp,Format-ReportSection,ConvertTo-EntraFalconHtmlText,Get-OrgInfo,Get-LogLevel,Write-Log,Invoke-MsGraphRefreshPIM,Write-LogVerbose,Invoke-AzureRoleProcessing,Get-AzureRoleAssignmentImpact,Get-AzureRoleBaseImpact,Get-AzureRoleScopeTypeCounts,Get-AzureRoleExposureImpact,Get-AzureRoleTierFromPermissions,Get-AzureRoleTierReasonDescription,Resolve-AzureRoleTier,Get-RegisterAuthMethodsUsers,Invoke-EntraRoleProcessing,Get-EntraPIMRoleAssignments,AuthCheckMSGraph,RefreshAuthenticationMsGraph,EnsureAuthSecurityFindingsMsGraph,RefreshAuthenticationSecurityFindingsMsGraph,Get-PimforGroupsAssignments,Invoke-CheckTokenExpiration,New-EntraFalconGraphTokenProvider,Reset-EntraFalconTokenProviderState,Get-EntraFalconBatchCoverage,Test-EntraFalconSuccessStatus,Invoke-EntraFalconGraphBatch,Get-EntraFalconObjectRelationshipChunked,Invoke-MsGraphAuthPIM,EnsureAuthMsGraph,Get-AzureRoleDetails,Get-AdministrativeUnitsWithMembers,Get-ConditionalAccessPolicies,Format-CapGraphError,Get-EntraRoleAssignments,Get-IntuneRbacRoleAssignments,Get-APIPermissionCategory,New-AppRoleReferenceCache,Resolve-AppRoleReference,Get-AppRoleReferenceApiName,Get-AppRoleReferenceResourceAppId,Resolve-DelegatedPermissionGrantDetails,Resolve-AppRoleAssignmentRecord,Get-AppRoleAssignmentImpact,Get-ApiPermissionImpactSummary,Get-ObjectInfo,Initialize-EntraFalconObjectInfoCache,EnsureAuthAzurePsNative,checkSubscriptionNative,Get-AllAzureIAMAssignmentsNative,Get-PIMForGroupsAssignmentsDetails,Show-EnumerationSummary,start-InitTasks,Set-AssessmentIdentity,Get-HighestTierLabel,Merge-HigherTierLabel,Merge-HigherImpact,Get-AzureImpactLevel,Get-AzureInheritedRoleWarningText,Get-GroupDetails,Merge-EntraFalconCatalogRbacAssignments,Get-GroupActiveRoleMetrics,Get-EntraFalconHostOs,Test-NonWindowsAuthFlowCompatibility,Get-KnownMaliciousEnterpriseApp,Get-EntraFalconSPNameAssessment
+Export-ModuleMember -Function Show-EntraFalconBanner,AuthenticationMSGraph,Get-TenantReportAvailability,Get-TenantDomains,Initialize-TenantReportTabs,Set-GlobalReportManifest,Get-EffectiveEntraLicense,Get-Devices,Get-UsersBasic,Get-AgentObjectBasics,Get-ServicePrincipalSignInActivityLookup,Test-EntraFalconServicePrincipalInactive,Get-EntraFalconMfaCapabilityState,Get-EntraFalconUsr012Decision,Resolve-DirectoryObjectReference,Export-EntraFalconDebugObjectDump,Export-EntraFalconSecurityFindingsJson,Export-EntraFalconDataJson,start-CleanUp,Format-ReportSection,ConvertTo-EntraFalconHtmlText,Get-OrgInfo,Get-LogLevel,Write-Log,Invoke-MsGraphRefreshPIM,Write-LogVerbose,Invoke-AzureRoleProcessing,Get-AzureRoleAssignmentImpact,Get-AzureRoleBaseImpact,Get-AzureRoleScopeTypeCounts,Get-AzureRoleExposureImpact,Get-AzureRoleTierFromPermissions,Get-AzureRoleTierReasonDescription,Resolve-AzureRoleTier,Get-RegisterAuthMethodsUsers,Invoke-EntraRoleProcessing,Get-EntraPIMRoleAssignments,AuthCheckMSGraph,RefreshAuthenticationMsGraph,EnsureAuthSecurityFindingsMsGraph,RefreshAuthenticationSecurityFindingsMsGraph,Get-PimforGroupsAssignments,Invoke-CheckTokenExpiration,New-EntraFalconGraphTokenProvider,Reset-EntraFalconTokenProviderState,Get-EntraFalconBatchCoverage,Test-EntraFalconSuccessStatus,Invoke-EntraFalconGraphBatch,Get-EntraFalconObjectRelationshipChunked,Invoke-MsGraphAuthPIM,EnsureAuthMsGraph,Get-AzureRoleDetails,Get-AdministrativeUnitsWithMembers,Get-ConditionalAccessPolicies,Format-CapGraphError,Get-EntraRoleAssignments,Get-IntuneRbacRoleAssignments,Get-APIPermissionCategory,New-AppRoleReferenceCache,Resolve-AppRoleReference,Get-AppRoleReferenceApiName,Get-AppRoleReferenceResourceAppId,Resolve-DelegatedPermissionGrantDetails,Resolve-AppRoleAssignmentRecord,Get-AppRoleAssignmentImpact,Get-ApiPermissionImpactSummary,Get-ObjectInfo,Initialize-EntraFalconObjectInfoCache,EnsureAuthAzurePsNative,checkSubscriptionNative,Get-AllAzureIAMAssignmentsNative,Get-PIMForGroupsAssignmentsDetails,Show-EnumerationSummary,start-InitTasks,Set-AssessmentIdentity,Get-HighestTierLabel,Merge-HigherTierLabel,Merge-HigherImpact,Get-AzureImpactLevel,Get-AzureInheritedRoleWarningText,Get-GroupDetails,Merge-EntraFalconCatalogRbacAssignments,Get-GroupActiveRoleMetrics,Get-EntraFalconHostOs,Test-NonWindowsAuthFlowCompatibility,Get-KnownMaliciousEnterpriseApp,Get-EntraFalconSPNameAssessment,New-EntraFalconSuppliedAccessToken,Read-EntraFalconSuppliedAccessToken,Update-EntraFalconSuppliedAccessToken

@@ -45,6 +45,18 @@
     - `BroCiManualCode`: BroCi + Manual Code flow
     - `BroCiToken`: BroCi flow using a supplied refresh token (`-BroCiToken`)
     - `ServicePrincipal`: Client Credentials flow using a custom app registration (`-SPClientId` + secret or certificate)
+    - `AccessToken`: Use already issued access tokens (`-GraphAccessToken`, optional `-ArmAccessToken`). No sign-in and no token refresh.
+
+    .PARAMETER GraphAccessToken
+    Microsoft Graph access token (JWT) used with `-AuthFlow AccessToken`.
+    The token is reused for every Graph-based check (main collection, PIM for Entra roles, PIM for Groups, Intune RBAC, special policy endpoints).
+    Checks are only as complete as the permissions (scp/roles) the token carries. Delegated and app-only tokens are supported.
+    The token cannot be refreshed. When it is invalid, expired or about to expire (10 minutes), EntraFalcon asks in the console
+    for a new one (paste it, or press Enter to read it from the clipboard, 's' to skip). Treat this value as sensitive secret material.
+
+    .PARAMETER ArmAccessToken
+    Optional Azure Resource Manager access token (JWT, audience https://management.azure.com) used with `-AuthFlow AccessToken`.
+    If omitted, Azure IAM role assignments are not assessed. Expired or invalid ARM tokens trigger the same console prompt as the Graph token.
 
     .PARAMETER BroCiToken
     Optional Bring Your Own BroCi refresh token.
@@ -117,7 +129,7 @@
 [CmdletBinding()]
 Param (
     [Parameter(Mandatory = $false)]
-    [ValidateSet("BroCi", "AuthCode", "DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal")]
+    [ValidateSet("BroCi", "AuthCode", "DeviceCode", "ManualCode", "BroCiManualCode", "BroCiToken", "ServicePrincipal", "AccessToken")]
     [string]$AuthFlow = "BroCi",
 
     [Parameter(Mandatory = $false)]
@@ -169,6 +181,13 @@ Param (
 
     [Parameter(Mandatory = $false)]
     [string]$BroCiToken,
+
+    # AccessToken flow params
+    [Parameter(Mandatory = $false)]
+    [string]$GraphAccessToken,
+
+    [Parameter(Mandatory = $false)]
+    [string]$ArmAccessToken,
 
     # ServicePrincipal credential params
     [Parameter(Mandatory = $false)]
@@ -248,6 +267,14 @@ if ($AuthFlow -eq "ServicePrincipal" -and [string]::IsNullOrWhiteSpace($Tenant))
     Write-Error "ServicePrincipal flow requires a tenant. Use -Tenant." -ErrorAction Stop
 }
 
+if ($AuthFlow -ne "AccessToken" -and (-not [string]::IsNullOrWhiteSpace($GraphAccessToken) -or -not [string]::IsNullOrWhiteSpace($ArmAccessToken))) {
+    Write-Error "Invalid parameter combination: -GraphAccessToken and -ArmAccessToken can only be used with -AuthFlow AccessToken." -ErrorAction Stop
+}
+
+if ($AuthFlow -eq "AccessToken" -and [string]::IsNullOrWhiteSpace($GraphAccessToken)) {
+    Write-Error "Invalid parameter combination: -AuthFlow AccessToken requires -GraphAccessToken." -ErrorAction Stop
+}
+
 # Check non-Windows auth flow compatibility (Linux/macOS)
 if (-not (Test-NonWindowsAuthFlowCompatibility -AuthFlow $AuthFlow -ReadmePath (Join-Path $ScriptRoot 'README.md'))) {
     return
@@ -284,6 +311,35 @@ if ($AuthFlow -eq "ServicePrincipal") {
     if ($SPPrivateKeyPemPassword) { $GLOBALAuthMethods.SPPrivateKeyPemPassword = $SPPrivateKeyPemPassword }
 }
 
+if ($AuthFlow -eq "AccessToken") {
+    # Validate and wrap the supplied tokens once, so every later step sees the usual token object shape.
+    # An invalid or expired token is not fatal in an interactive console: the user is asked for a new one.
+    try {
+        $GraphTokenObject = New-EntraFalconSuppliedAccessToken -AccessToken $GraphAccessToken -Resource Graph -ParameterName "GraphAccessToken" -ErrorAction Stop
+    } catch {
+        $GraphTokenObject = Read-EntraFalconSuppliedAccessToken -Resource Graph -Reason $_.Exception.Message
+        if ($null -eq $GraphTokenObject) {
+            Write-Error "No valid Microsoft Graph access token. Aborting." -ErrorAction Stop
+        }
+    }
+
+    $ArmTokenObject = $null
+    if (-not [string]::IsNullOrWhiteSpace($ArmAccessToken)) {
+        try {
+            $ArmTokenObject = New-EntraFalconSuppliedAccessToken -AccessToken $ArmAccessToken -Resource Arm -ParameterName "ArmAccessToken" -ErrorAction Stop
+            if ($GraphTokenObject.TenantId -and $ArmTokenObject.TenantId -and $GraphTokenObject.TenantId -ne $ArmTokenObject.TenantId) {
+                throw "Invalid -ArmAccessToken: tenant ($($ArmTokenObject.TenantId)) differs from the -GraphAccessToken tenant ($($GraphTokenObject.TenantId))."
+            }
+        } catch {
+            $ArmTokenObject = Read-EntraFalconSuppliedAccessToken -Resource Arm -Reason $_.Exception.Message -ExpectedTenantId $GraphTokenObject.TenantId
+            if ($null -eq $ArmTokenObject) {
+                Write-Host "[!] No valid ARM access token: Azure IAM will not be assessed."
+            }
+        }
+    }
+    $GLOBALAuthMethods.GraphAccessToken = $GraphTokenObject
+    if ($ArmTokenObject) { $GLOBALAuthMethods.ArmAccessToken = $ArmTokenObject }
+}
 
 #Define additional authentication parameters
 $Global:GLOBALEntraFalconLogLevel = $LogLevel
@@ -437,8 +493,8 @@ $global:GLOBALSecurityFindingsAccessContext = @{
 
 # Authentication for Security Findings
 $isBroCiFlow = @("BroCi", "BroCiManualCode", "BroCiToken") -contains $AuthFlow
-if ($isBroCiFlow -or $AuthFlow -eq "ServicePrincipal") {
-    Write-Log -Level Verbose -Message "[SecurityFindings] BroCi/ServicePrincipal flow detected. Reusing existing Graph token for special policy endpoints."
+if ($isBroCiFlow -or $AuthFlow -eq "ServicePrincipal" -or $AuthFlow -eq "AccessToken") {
+    Write-Log -Level Verbose -Message "[SecurityFindings] BroCi/ServicePrincipal/AccessToken flow detected. Reusing existing Graph token for special policy endpoints."
 } elseif ($AuthFlow -eq "DeviceCode") {
     $global:GLOBALSecurityFindingsAccessContext.TokenSource = "Unavailable"
     $global:GLOBALSecurityFindingsAccessContext.IsAvailable = $false

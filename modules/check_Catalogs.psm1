@@ -92,9 +92,9 @@ function Get-CatalogsRawData {
     )
 
     $warnings = [System.Collections.Generic.List[string]]::new()
-    $supportedFlows = @('BroCi', 'BroCiManualCode', 'BroCiToken', 'ServicePrincipal')
+    $supportedFlows = @('BroCi', 'BroCiManualCode', 'BroCiToken', 'ServicePrincipal', 'AccessToken')
     if ($supportedFlows -notcontains $AuthFlow) {
-        $warnings.Add("Coverage gap: Catalogs and Identity Governance RBAC were not assessed because Entitlement Management APIs are only queried with BroCi-based flows or ServicePrincipal flow.")
+        $warnings.Add("Coverage gap: Catalogs and Identity Governance RBAC were not assessed because Entitlement Management APIs are only queried with BroCi-based flows, ServicePrincipal flow or AccessToken flow.")
         return [pscustomobject]@{
             IsApplicable = $true; NotApplicableReason = ''
             IsAvailable = $false; IsSkipped = $true; RbacAvailable = $false; Warnings = @($warnings)
