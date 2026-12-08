@@ -648,11 +648,11 @@ function Get-AccessPackagesRawData {
     ############################## Script section ########################
 
     # Raw collection runs early so report tab availability can be decided before report navigation is initialized.
-    $supportedFlows = @("BroCi", "BroCiManualCode", "BroCiToken", "ServicePrincipal")
+    $supportedFlows = @("BroCi", "BroCiManualCode", "BroCiToken", "ServicePrincipal", "AccessToken")
     $Warnings = [System.Collections.Generic.List[string]]::new()
 
     if ($supportedFlows -notcontains $AuthFlow) {
-        $Warnings.Add("Coverage gap: Access Packages were not assessed because Entitlement Management APIs are only queried with BroCi-based flows or ServicePrincipal flow.")
+        $Warnings.Add("Coverage gap: Access Packages were not assessed because Entitlement Management APIs are only queried with BroCi-based flows, ServicePrincipal flow or AccessToken flow.")
         Write-Log -Level Verbose -Message "[AccessPackages] Skipping Access Package collection for auth flow '$AuthFlow'."
         return [pscustomobject]@{
             IsApplicable                 = $true
