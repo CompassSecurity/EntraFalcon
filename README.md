@@ -205,7 +205,7 @@ Uses access tokens that were obtained elsewhere (e.g. from another tool, a brows
 
 - `-GraphAccessToken` must have the audience `https://graph.microsoft.com`; `-ArmAccessToken` must have the audience `https://management.azure.com` (or `https://management.core.windows.net`). Both must come from the same tenant.
 - Delegated and app-only tokens are supported. The Graph token is reused for all Graph-based checks (including PIM, PIM for Groups, Intune RBAC and Access Packages); checks the token is not permitted to run are reported as coverage gaps.
-- The tokens cannot be refreshed. Tokens usually live 60–90 minutes, so large tenants may not finish in time (consider `-LimitResults` or `-SkipPimForGroups`).
+- The tokens cannot be refreshed. When a Graph or ARM token is invalid, expired, rejected with HTTP 401 or expires within 10 minutes, EntraFalcon pauses and asks in the console for a new one: paste it, press Enter to read it from the clipboard, or type `s` to skip. The new token must belong to the same tenant. Skipping near expiry keeps the current token until it has expired; skipping an expired token disables further prompts for that resource. In non-interactive sessions no prompt is shown.
 - Treat the tokens as secrets: they are visible in the process list and the shell history.
 
 #### Fallback: Auth Code Flow (Windows only)
