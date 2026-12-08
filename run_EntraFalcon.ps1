@@ -51,11 +51,12 @@
     Microsoft Graph access token (JWT) used with `-AuthFlow AccessToken`.
     The token is reused for every Graph-based check (main collection, PIM for Entra roles, PIM for Groups, Intune RBAC, special policy endpoints).
     Checks are only as complete as the permissions (scp/roles) the token carries. Delegated and app-only tokens are supported.
-    The token cannot be refreshed: the run fails once the token expires. Treat this value as sensitive secret material.
+    The token cannot be refreshed. When it is invalid, expired or about to expire (10 minutes), EntraFalcon asks in the console
+    for a new one (paste it, or press Enter to read it from the clipboard, 's' to skip). Treat this value as sensitive secret material.
 
     .PARAMETER ArmAccessToken
     Optional Azure Resource Manager access token (JWT, audience https://management.azure.com) used with `-AuthFlow AccessToken`.
-    If omitted, Azure IAM role assignments are not assessed.
+    If omitted, Azure IAM role assignments are not assessed. Expired or invalid ARM tokens trigger the same console prompt as the Graph token.
 
     .PARAMETER BroCiToken
     Optional Bring Your Own BroCi refresh token.
@@ -312,12 +313,28 @@ if ($AuthFlow -eq "ServicePrincipal") {
 
 if ($AuthFlow -eq "AccessToken") {
     # Validate and wrap the supplied tokens once, so every later step sees the usual token object shape.
-    $GraphTokenObject = New-EntraFalconSuppliedAccessToken -AccessToken $GraphAccessToken -Resource Graph -ParameterName "GraphAccessToken"
+    # An invalid or expired token is not fatal in an interactive console: the user is asked for a new one.
+    try {
+        $GraphTokenObject = New-EntraFalconSuppliedAccessToken -AccessToken $GraphAccessToken -Resource Graph -ParameterName "GraphAccessToken" -ErrorAction Stop
+    } catch {
+        $GraphTokenObject = Read-EntraFalconSuppliedAccessToken -Resource Graph -Reason $_.Exception.Message
+        if ($null -eq $GraphTokenObject) {
+            Write-Error "No valid Microsoft Graph access token. Aborting." -ErrorAction Stop
+        }
+    }
+
     $ArmTokenObject = $null
     if (-not [string]::IsNullOrWhiteSpace($ArmAccessToken)) {
-        $ArmTokenObject = New-EntraFalconSuppliedAccessToken -AccessToken $ArmAccessToken -Resource Arm -ParameterName "ArmAccessToken"
-        if ($GraphTokenObject.TenantId -and $ArmTokenObject.TenantId -and $GraphTokenObject.TenantId -ne $ArmTokenObject.TenantId) {
-            Write-Error "Invalid -ArmAccessToken: tenant ($($ArmTokenObject.TenantId)) differs from the -GraphAccessToken tenant ($($GraphTokenObject.TenantId))." -ErrorAction Stop
+        try {
+            $ArmTokenObject = New-EntraFalconSuppliedAccessToken -AccessToken $ArmAccessToken -Resource Arm -ParameterName "ArmAccessToken" -ErrorAction Stop
+            if ($GraphTokenObject.TenantId -and $ArmTokenObject.TenantId -and $GraphTokenObject.TenantId -ne $ArmTokenObject.TenantId) {
+                throw "Invalid -ArmAccessToken: tenant ($($ArmTokenObject.TenantId)) differs from the -GraphAccessToken tenant ($($GraphTokenObject.TenantId))."
+            }
+        } catch {
+            $ArmTokenObject = Read-EntraFalconSuppliedAccessToken -Resource Arm -Reason $_.Exception.Message -ExpectedTenantId $GraphTokenObject.TenantId
+            if ($null -eq $ArmTokenObject) {
+                Write-Host "[!] No valid ARM access token: Azure IAM will not be assessed."
+            }
         }
     }
     $GLOBALAuthMethods.GraphAccessToken = $GraphTokenObject
